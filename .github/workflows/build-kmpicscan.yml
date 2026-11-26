@@ -1,0 +1,877 @@
+name: Build KmPicScan APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Generate KmPicScan Android Project
+        run: |
+          mkdir -p app/src/main/java/com/km/picscan
+          mkdir -p app/src/main/res/values
+          mkdir -p gradle/wrapper
+
+          # 1. settings.gradle
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "KmPicScan"
+          include ':app'
+          EOF
+
+          # 2. Root build.gradle
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF
+
+          # 3. gradle.properties
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          # 4. app/build.gradle
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.km.picscan'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.km.picscan"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+              buildFeatures {
+                  compose true
+              }
+              composeOptions {
+                  kotlinCompilerExtensionVersion '1.5.8'
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.12.0'
+              implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.7.0'
+              implementation 'androidx.activity:activity-compose:1.8.2'
+              implementation platform('androidx.compose:compose-bom:2024.02.00')
+              implementation 'androidx.compose.ui:ui'
+              implementation 'androidx.compose.ui:ui-graphics'
+              implementation 'androidx.compose.material3:material3'
+              implementation 'androidx.compose.material:material-icons-extended'
+              implementation 'androidx.documentfile:documentfile:1.0.1'
+              implementation 'io.coil-kt:coil-compose:2.6.0'
+              implementation 'com.google.mlkit:text-recognition:16.0.1'
+              implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+              implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.7.3'
+          }
+          EOF
+
+          # 5. AndroidManifest.xml (Includes VIEW and SEND intent filters for Open With & Share)
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:label="KmPicScan"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+
+                      <!-- Standard Launcher -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+
+                      <!-- Open With option -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="image/*" />
+                      </intent-filter>
+
+                      <!-- Share option -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="image/*" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          # 6. MainActivity.kt (Full UI, Folder Picker, Zoomable Viewer, ML Kit Offline OCR, Search Tab)
+          cat << 'EOF' > app/src/main/java/com/km/picscan/MainActivity.kt
+          package com.km.picscan
+
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.BackHandler
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.gestures.detectTransformGestures
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.grid.GridCells
+          import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+          import androidx.compose.foundation.lazy.grid.items
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.automirrored.filled.ArrowBack
+          import androidx.compose.material.icons.filled.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.graphicsLayer
+          import androidx.compose.ui.input.pointer.pointerInput
+          import androidx.compose.ui.layout.ContentScale
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.documentfile.provider.DocumentFile
+          import coil.compose.AsyncImage
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.tasks.await
+          import kotlinx.coroutines.withContext
+
+          data class ImageItem(
+              val uri: Uri,
+              val name: String,
+              val lastModified: Long
+          )
+
+          data class SearchMatch(
+              val image: ImageItem,
+              val extractedText: String
+          )
+
+          class MainActivity : ComponentActivity() {
+              private var externalImageUri by mutableStateOf<Uri?>(null)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  handleIncomingIntent(intent)
+
+                  setContent {
+                      MaterialTheme(colorScheme = darkColorScheme()) {
+                          KmPicScanApp(
+                              externalUri = externalImageUri,
+                              onClearExternalUri = { externalImageUri = null }
+                          )
+                      }
+                  }
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  handleIncomingIntent(intent)
+              }
+
+              private fun handleIncomingIntent(intent: Intent?) {
+                  if (intent == null) return
+                  when (intent.action) {
+                      Intent.ACTION_VIEW -> {
+                          intent.data?.let { externalImageUri = it }
+                      }
+                      Intent.ACTION_SEND -> {
+                          val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                              intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                          } else {
+                              @Suppress("DEPRECATION")
+                              intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                          }
+                          if (uri != null) {
+                              externalImageUri = uri
+                          }
+                      }
+                  }
+              }
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun KmPicScanApp(
+              externalUri: Uri?,
+              onClearExternalUri: () -> Unit
+          ) {
+              val context = LocalContext.current
+              val prefs = remember { context.getSharedPreferences("kmpicscan_prefs", Context.MODE_PRIVATE) }
+              val scope = rememberCoroutineScope()
+
+              var selectedTab by remember { mutableIntStateOf(0) }
+              var folderUri by remember {
+                  mutableStateOf(prefs.getString("saved_folder_uri", null)?.let { Uri.parse(it) })
+              }
+              var folderImages by remember { mutableStateOf<List<ImageItem>>(emptyList()) }
+              var isLoadingFolder by remember { mutableStateOf(false) }
+
+              // Viewer state (either from folder click or external Open With / Share)
+              var viewingImage by remember { mutableStateOf<ImageItem?>(null) }
+
+              LaunchedEffect(externalUri) {
+                  if (externalUri != null) {
+                      viewingImage = ImageItem(
+                          uri = externalUri,
+                          name = getFileName(context, externalUri),
+                          lastModified = System.currentTimeMillis()
+                      )
+                  }
+              }
+
+              // Load images whenever folderUri changes
+              LaunchedEffect(folderUri) {
+                  val currentUri = folderUri ?: return@LaunchedEffect
+                  isLoadingFolder = true
+                  folderImages = loadImagesFromFolder(context, currentUri)
+                  isLoadingFolder = false
+              }
+
+              val folderPickerLauncher = rememberLauncherForActivityResult(
+                  contract = ActivityResultContracts.OpenDocumentTree()
+              ) { uri: Uri? ->
+                  if (uri != null) {
+                      try {
+                          val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                          context.contentResolver.takePersistableUriPermission(uri, takeFlags)
+                      } catch (_: Exception) { }
+                      prefs.edit().putString("saved_folder_uri", uri.toString()).apply()
+                      folderUri = uri
+                  }
+              }
+
+              // Full-screen Viewer Overlay
+              if (viewingImage != null) {
+                  BackHandler {
+                      viewingImage = null
+                      onClearExternalUri()
+                  }
+                  PictureViewerScreen(
+                      image = viewingImage!!,
+                      onBack = {
+                          viewingImage = null
+                          onClearExternalUri()
+                      }
+                  )
+                  return
+              }
+
+              Scaffold(
+                  topBar = {
+                      TopAppBar(
+                          title = {
+                              Column {
+                                  Text("KmPicScan", fontWeight = FontWeight.Bold)
+                                  val folderName = folderUri?.let {
+                                      DocumentFile.fromTreeUri(context, it)?.name ?: "Selected Folder"
+                                  } ?: "No folder selected"
+                                  Text(
+                                      text = folderName,
+                                      fontSize = 12.sp,
+                                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                      maxLines = 1,
+                                      overflow = TextOverflow.Ellipsis
+                                  )
+                              }
+                          },
+                          actions = {
+                              FilledTonalButton(
+                                  onClick = { folderPickerLauncher.launch(null) },
+                                  modifier = Modifier.padding(end = 8.dp)
+                              ) {
+                                  Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                  Spacer(Modifier.width(6.dp))
+                                  Text("Select Folder")
+                              }
+                          }
+                      )
+                  },
+                  bottomBar = {
+                      NavigationBar {
+                          NavigationBarItem(
+                              selected = selectedTab == 0,
+                              onClick = { selectedTab = 0 },
+                              icon = { Icon(Icons.Default.PhotoLibrary, contentDescription = "Gallery") },
+                              label = { Text("Gallery & Scan") }
+                          )
+                          NavigationBarItem(
+                              selected = selectedTab == 1,
+                              onClick = { selectedTab = 1 },
+                              icon = { Icon(Icons.Default.Search, contentDescription = "Search Content") },
+                              label = { Text("Search Content") }
+                          )
+                      }
+                  }
+              ) { padding ->
+                  Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+                      when (selectedTab) {
+                          0 -> GalleryTab(
+                              folderUri = folderUri,
+                              images = folderImages,
+                              isLoading = isLoadingFolder,
+                              onSelectFolder = { folderPickerLauncher.launch(null) },
+                              onOpenImage = { viewingImage = it }
+                          )
+                          1 -> SearchContentTab(
+                              folderUri = folderUri,
+                              images = folderImages,
+                              onSelectFolder = { folderPickerLauncher.launch(null) },
+                              onOpenImage = { viewingImage = it }
+                          )
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun GalleryTab(
+              folderUri: Uri?,
+              images: List<ImageItem>,
+              isLoading: Boolean,
+              onSelectFolder: () -> Unit,
+              onOpenImage: (ImageItem) -> Unit
+          ) {
+              if (folderUri == null) {
+                  EmptyFolderPrompt(onSelectFolder)
+                  return
+              }
+
+              if (isLoading) {
+                  Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                      CircularProgressIndicator()
+                  }
+                  return
+              }
+
+              if (images.isEmpty()) {
+                  Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                      Text("No pictures found in this folder.", color = Color.Gray)
+                  }
+                  return
+              }
+
+              LazyVerticalGrid(
+                  columns = GridCells.Adaptive(minSize = 115.dp),
+                  contentPadding = PaddingValues(6.dp),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalArrangement = Arrangement.spacedBy(6.dp),
+                  modifier = Modifier.fillMaxSize()
+              ) {
+                  items(images, key = { it.uri.toString() }) { item ->
+                      Box(
+                          modifier = Modifier
+                              .aspectRatio(1f)
+                              .clip(RoundedCornerShape(8.dp))
+                              .background(Color(0xFF1E1E1E))
+                              .clickable { onOpenImage(item) }
+                      ) {
+                          AsyncImage(
+                              model = item.uri,
+                              contentDescription = item.name,
+                              contentScale = ContentScale.Crop,
+                              modifier = Modifier.fillMaxSize()
+                          )
+                          Box(
+                              modifier = Modifier
+                                  .align(Alignment.BottomCenter)
+                                  .fillMaxWidth()
+                                  .background(Color.Black.copy(alpha = 0.55f))
+                                  .padding(horizontal = 4.dp, vertical = 2.dp)
+                          ) {
+                              Text(
+                                  text = item.name,
+                                  fontSize = 10.sp,
+                                  color = Color.White,
+                                  maxLines = 1,
+                                  overflow = TextOverflow.Ellipsis
+                              )
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun SearchContentTab(
+              folderUri: Uri?,
+              images: List<ImageItem>,
+              onSelectFolder: () -> Unit,
+              onOpenImage: (ImageItem) -> Unit
+          ) {
+              val context = LocalContext.current
+              val scope = rememberCoroutineScope()
+
+              var queryText by remember { mutableStateOf("") }
+              var isScanning by remember { mutableStateOf(false) }
+              var scannedCount by remember { mutableIntStateOf(0) }
+              var matches by remember { mutableStateOf<List<SearchMatch>>(emptyList()) }
+              var hasSearched by remember { mutableStateOf(false) }
+
+              // Cache OCR text per URI so repeated searches in the same folder are instant
+              val ocrCache = remember { mutableStateMapOf<String, String>() }
+
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .padding(12.dp)
+              ) {
+                  OutlinedTextField(
+                      value = queryText,
+                      onValueChange = { queryText = it },
+                      label = { Text("Type or paste text to search in pictures") },
+                      modifier = Modifier.fillMaxWidth(),
+                      minLines = 2,
+                      maxLines = 4,
+                      trailingIcon = {
+                          Row {
+                              IconButton(onClick = {
+                                  val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                  val pasted = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+                                  if (!pasted.isNullOrBlank()) {
+                                      queryText = pasted
+                                  } else {
+                                      Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                  }
+                              }) {
+                                  Icon(Icons.Default.ContentPaste, contentDescription = "Paste")
+                              }
+                              if (queryText.isNotEmpty()) {
+                                  IconButton(onClick = {
+                                      queryText = ""
+                                      matches = emptyList()
+                                      hasSearched = false
+                                  }) {
+                                      Icon(Icons.Default.Clear, contentDescription = "Clear")
+                                  }
+                              }
+                          }
+                      }
+                  )
+
+                  Spacer(Modifier.height(10.dp))
+
+                  Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                      OutlinedButton(
+                          onClick = onSelectFolder,
+                          modifier = Modifier.weight(1f)
+                      ) {
+                          Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
+                          Spacer(Modifier.width(6.dp))
+                          Text(if (folderUri == null) "Pick Folder" else "Change Folder (${images.size})")
+                      }
+
+                      Button(
+                          onClick = {
+                              if (folderUri == null) {
+                                  Toast.makeText(context, "Please select a folder first", Toast.LENGTH_SHORT).show()
+                                  return@Button
+                              }
+                              if (queryText.isBlank()) {
+                                  Toast.makeText(context, "Enter or paste text to search", Toast.LENGTH_SHORT).show()
+                                  return@Button
+                              }
+                              scope.launch {
+                                  isScanning = true
+                                  scannedCount = 0
+                                  matches = emptyList()
+                                  hasSearched = true
+                                  val needle = queryText.trim().lowercase()
+                                  val found = mutableListOf<SearchMatch>()
+
+                                  for (img in images) {
+                                      val key = img.uri.toString()
+                                      val text = ocrCache[key] ?: run {
+                                          val recognized = extractTextFromUri(context, img.uri)
+                                          ocrCache[key] = recognized
+                                          recognized
+                                      }
+                                      scannedCount++
+                                      if (text.lowercase().contains(needle)) {
+                                          found.add(SearchMatch(img, text))
+                                          matches = found.toList()
+                                      }
+                                  }
+                                  isScanning = false
+                              }
+                          },
+                          enabled = !isScanning,
+                          modifier = Modifier.weight(1f)
+                      ) {
+                          Icon(Icons.Default.DocumentScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                          Spacer(Modifier.width(6.dp))
+                          Text(if (isScanning) "Scanning..." else "Scan & Search")
+                      }
+                  }
+
+                  if (isScanning) {
+                      Spacer(Modifier.height(10.dp))
+                      LinearProgressIndicator(
+                          progress = { if (images.isEmpty()) 0f else scannedCount.toFloat() / images.size.toFloat() },
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                      Text(
+                          text = "Scanning picture $scannedCount of ${images.size}...",
+                          fontSize = 12.sp,
+                          color = MaterialTheme.colorScheme.primary,
+                          modifier = Modifier.padding(top = 4.dp)
+                      )
+                  }
+
+                  Spacer(Modifier.height(10.dp))
+
+                  if (hasSearched && !isScanning && matches.isEmpty()) {
+                      Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                          Text("No matching text found in ${images.size} pictures.", color = Color.Gray)
+                      }
+                  } else {
+                      LazyColumn(
+                          verticalArrangement = Arrangement.spacedBy(8.dp),
+                          modifier = Modifier.fillMaxSize()
+                      ) {
+                          items(matches, key = { it.image.uri.toString() }) { match ->
+                              Card(
+                                  modifier = Modifier
+                                      .fillMaxWidth()
+                                      .clickable { onOpenImage(match.image) },
+                                  shape = RoundedCornerShape(10.dp)
+                              ) {
+                                  Row(
+                                      modifier = Modifier.padding(10.dp),
+                                      verticalAlignment = Alignment.CenterVertically
+                                  ) {
+                                      AsyncImage(
+                                          model = match.image.uri,
+                                          contentDescription = match.image.name,
+                                          contentScale = ContentScale.Crop,
+                                          modifier = Modifier
+                                              .size(72.dp)
+                                              .clip(RoundedCornerShape(8.dp))
+                                      )
+                                      Spacer(Modifier.width(12.dp))
+                                      Column(modifier = Modifier.weight(1f)) {
+                                          Text(
+                                              text = match.image.name,
+                                              fontWeight = FontWeight.Bold,
+                                              maxLines = 1,
+                                              overflow = TextOverflow.Ellipsis
+                                          )
+                                          Spacer(Modifier.height(4.dp))
+                                          Text(
+                                              text = match.extractedText.replace("\n", " "),
+                                              fontSize = 12.sp,
+                                              color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                              maxLines = 3,
+                                              overflow = TextOverflow.Ellipsis
+                                          )
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun PictureViewerScreen(
+              image: ImageItem,
+              onBack: () -> Unit
+          ) {
+              val context = LocalContext.current
+              val scope = rememberCoroutineScope()
+
+              var scale by remember { mutableFloatStateOf(1f) }
+              var offset by remember { mutableStateOf(Offset.Zero) }
+
+              var isScanning by remember { mutableStateOf(false) }
+              var scannedText by remember { mutableStateOf<String?>(null) }
+
+              Scaffold(
+                  topBar = {
+                      TopAppBar(
+                          title = {
+                              Text(
+                                  text = image.name,
+                                  maxLines = 1,
+                                  overflow = TextOverflow.Ellipsis,
+                                  fontSize = 16.sp
+                              )
+                          },
+                          navigationIcon = {
+                              IconButton(onClick = onBack) {
+                                  Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                              }
+                          },
+                          actions = {
+                              if (scale > 1f) {
+                                  IconButton(onClick = {
+                                      scale = 1f
+                                      offset = Offset.Zero
+                                  }) {
+                                      Icon(Icons.Default.ZoomOutMap, contentDescription = "Reset Zoom")
+                                  }
+                              }
+                              Button(
+                                  onClick = {
+                                      scope.launch {
+                                          isScanning = true
+                                          val result = extractTextFromUri(context, image.uri)
+                                          scannedText = result.ifBlank { "No readable text detected in this picture." }
+                                          isScanning = false
+                                      }
+                                  },
+                                  enabled = !isScanning,
+                                  modifier = Modifier.padding(end = 8.dp)
+                              ) {
+                                  Icon(Icons.Default.DocumentScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                  Spacer(Modifier.width(6.dp))
+                                  Text(if (isScanning) "Scanning..." else "Scan Text")
+                              }
+                          }
+                      )
+                  }
+              ) { padding ->
+                  Box(
+                      modifier = Modifier
+                          .padding(padding)
+                          .fillMaxSize()
+                          .background(Color.Black)
+                          .pointerInput(Unit) {
+                              detectTransformGestures { _, pan, zoom, _ ->
+                                  scale = (scale * zoom).coerceIn(1f, 5f)
+                                  if (scale > 1f) {
+                                      offset += pan
+                                  } else {
+                                      offset = Offset.Zero
+                                  }
+                              }
+                          },
+                      contentAlignment = Alignment.Center
+                  ) {
+                      AsyncImage(
+                          model = image.uri,
+                          contentDescription = image.name,
+                          contentScale = ContentScale.Fit,
+                          modifier = Modifier
+                              .fillMaxSize()
+                              .graphicsLayer(
+                                  scaleX = scale,
+                                  scaleY = scale,
+                                  translationX = offset.x,
+                                  translationY = offset.y
+                              )
+                      )
+
+                      if (isScanning) {
+                          CircularProgressIndicator()
+                      }
+                  }
+
+                  if (scannedText != null) {
+                      ModalBottomSheet(
+                          onDismissRequest = { scannedText = null }
+                      ) {
+                          Column(
+                              modifier = Modifier
+                                  .fillMaxWidth()
+                                  .padding(horizontal = 16.dp, vertical = 8.dp)
+                          ) {
+                              Row(
+                                  modifier = Modifier.fillMaxWidth(),
+                                  horizontalArrangement = Arrangement.SpaceBetween,
+                                  verticalAlignment = Alignment.CenterVertically
+                              ) {
+                                  Text("Scanned Content", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                  FilledTonalButton(onClick = {
+                                      val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                      clipboard.setPrimaryClip(ClipData.newPlainText("Scanned Text", scannedText))
+                                      Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                                  }) {
+                                      Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                      Spacer(Modifier.width(6.dp))
+                                      Text("Copy All")
+                                  }
+                              }
+                              Spacer(Modifier.height(10.dp))
+                              Surface(
+                                  color = MaterialTheme.colorScheme.surfaceVariant,
+                                  shape = RoundedCornerShape(8.dp),
+                                  modifier = Modifier
+                                      .fillMaxWidth()
+                                      .heightIn(min = 100.dp, max = 320.dp)
+                              ) {
+                                  Text(
+                                      text = scannedText!!,
+                                      modifier = Modifier
+                                          .padding(12.dp)
+                                          .verticalScroll(rememberScrollState()),
+                                      fontSize = 14.sp
+                                  )
+                              }
+                              Spacer(Modifier.height(20.dp))
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun EmptyFolderPrompt(onSelectFolder: () -> Unit) {
+              Column(
+                  modifier = Modifier.fillMaxSize().padding(24.dp),
+                  verticalArrangement = Arrangement.Center,
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                  Icon(
+                      imageVector = Icons.Default.PhotoLibrary,
+                      contentDescription = null,
+                      modifier = Modifier.size(64.dp),
+                      tint = MaterialTheme.colorScheme.primary
+                  )
+                  Spacer(Modifier.height(12.dp))
+                  Text("Select a Picture Folder", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                  Text(
+                      text = "Choose a folder to view images, scan text inside them, or search across all photos.",
+                      color = Color.Gray,
+                      fontSize = 13.sp,
+                      modifier = Modifier.padding(top = 6.dp, bottom = 16.dp)
+                  )
+                  Button(onClick = onSelectFolder) {
+                      Icon(Icons.Default.FolderOpen, contentDescription = null)
+                      Spacer(Modifier.width(8.dp))
+                      Text("Choose Folder")
+                  }
+              }
+          }
+
+          suspend fun loadImagesFromFolder(context: Context, treeUri: Uri): List<ImageItem> = withContext(Dispatchers.IO) {
+              val root = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext emptyList()
+              val supportedExt = setOf("jpg", "jpeg", "png", "webp", "bmp", "heic")
+              root.listFiles()
+                  .filter { file ->
+                      file.isFile && (
+                          (file.type?.startsWith("image/") == true) ||
+                          (file.name?.substringAfterLast('.', "")?.lowercase() in supportedExt)
+                      )
+                  }
+                  .map { file ->
+                      ImageItem(
+                          uri = file.uri,
+                          name = file.name ?: "Image",
+                          lastModified = file.lastModified()
+                      )
+                  }
+                  .sortedByDescending { it.lastModified }
+          }
+
+          suspend fun extractTextFromUri(context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
+              try {
+                  val image = InputImage.fromFilePath(context, uri)
+                  val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                  val result = recognizer.process(image).await()
+                  result.text
+              } catch (e: Exception) {
+                  ""
+              }
+          }
+
+          fun getFileName(context: Context, uri: Uri): String {
+              return DocumentFile.fromSingleUri(context, uri)?.name ?: uri.lastPathSegment ?: "Shared Picture"
+          }
+          EOF
+
+      - name: Initialize Gradle Wrapper
+        run: gradle wrapper --gradle-version 8.5
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug
+
+      - name: Upload KmPicScan APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: KmPicScan-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
