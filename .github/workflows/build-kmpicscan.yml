@@ -39,7 +39,6 @@ jobs:
 
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
 
-          # Accept all SDK licenses cleanly without broken pipe errors
           set +o pipefail
           yes "y" | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
           set -o pipefail
@@ -53,6 +52,7 @@ jobs:
         run: |
           set -e
           cd "${GITHUB_WORKSPACE}"
+          rm -rf app/src/main
           mkdir -p app/src/main/java/com/km/picscan
           mkdir -p gradle/wrapper
 
@@ -106,8 +106,8 @@ jobs:
                   applicationId "com.km.picscan"
                   minSdk 24
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 2
+                  versionName "1.1"
               }
 
               buildTypes {
@@ -148,10 +148,13 @@ jobs:
           }
           EOF
 
-          # 5. AndroidManifest.xml (Open With & Share support)
+          # 5. AndroidManifest.xml with gallery media permissions + Open With / Share intent filters
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
               <application
                   android:allowBackup="true"
@@ -189,13 +192,17 @@ jobs:
           cat << 'EOF' > app/src/main/java/com/km/picscan/MainActivity.kt
           package com.km.picscan
 
+          import android.Manifest
           import android.content.ClipData
           import android.content.ClipboardManager
+          import android.content.ContentUris
           import android.content.Context
           import android.content.Intent
+          import android.content.pm.PackageManager
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
+          import android.provider.MediaStore
           import android.widget.Toast
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.BackHandler
@@ -228,10 +235,12 @@ jobs:
           import androidx.compose.ui.input.pointer.pointerInput
           import androidx.compose.ui.layout.ContentScale
           import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontFamily
           import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.text.style.TextOverflow
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
+          import androidx.core.content.ContextCompat
           import androidx.documentfile.provider.DocumentFile
           import coil.compose.AsyncImage
           import com.google.mlkit.vision.common.InputImage
@@ -242,15 +251,47 @@ jobs:
           import kotlinx.coroutines.tasks.await
           import kotlinx.coroutines.withContext
 
-          data class ImageItem(
+          data class PhotoItem(
               val uri: Uri,
               val name: String,
-              val lastModified: Long
+              val folderName: String,
+              val relativePath: String,
+              val dateAdded: Long
           )
 
-          data class SearchMatch(
-              val image: ImageItem,
-              val extractedText: String
+          data class GalleryFolder(
+              val name: String,
+              val photos: List<PhotoItem>
+          ) {
+              val coverUri: Uri get() = photos.first().uri
+              val count: Int get() = photos.size
+          }
+
+          data class SearchHit(
+              val photo: PhotoItem,
+              val matchedText: String
+          )
+
+          private val CleanDarkColors = darkColorScheme(
+              primary = Color(0xFF64B5F6),
+              onPrimary = Color(0xFF061A2B),
+              primaryContainer = Color(0xFF13334D),
+              onPrimaryContainer = Color(0xFFD0E8FF),
+              surface = Color(0xFF121212),
+              onSurface = Color(0xFFECECEC),
+              surfaceVariant = Color(0xFF1E1E1E),
+              onSurfaceVariant = Color(0xFFA8A8A8),
+              background = Color(0xFF121212),
+              onBackground = Color(0xFFECECEC)
+          )
+
+          private val CleanTypography = Typography(
+              titleLarge = Typography().titleLarge.copy(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold),
+              titleMedium = Typography().titleMedium.copy(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium),
+              bodyLarge = Typography().bodyLarge.copy(fontFamily = FontFamily.SansSerif),
+              bodyMedium = Typography().bodyMedium.copy(fontFamily = FontFamily.SansSerif),
+              labelLarge = Typography().labelLarge.copy(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium),
+              labelMedium = Typography().labelMedium.copy(fontFamily = FontFamily.SansSerif)
           )
 
           class MainActivity : ComponentActivity() {
@@ -261,7 +302,10 @@ jobs:
                   handleIncomingIntent(intent)
 
                   setContent {
-                      MaterialTheme(colorScheme = darkColorScheme()) {
+                      MaterialTheme(
+                          colorScheme = CleanDarkColors,
+                          typography = CleanTypography
+                      ) {
                           KmPicScanApp(
                               externalUri = externalImageUri,
                               onClearExternalUri = { externalImageUri = null }
@@ -297,6 +341,21 @@ jobs:
               }
           }
 
+          fun requiredGalleryPermission(): String {
+              return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                  Manifest.permission.READ_MEDIA_IMAGES
+              } else {
+                  Manifest.permission.READ_EXTERNAL_STORAGE
+              }
+          }
+
+          fun hasGalleryPermission(context: Context): Boolean {
+              return ContextCompat.checkSelfPermission(
+                  context,
+                  requiredGalleryPermission()
+              ) == PackageManager.PERMISSION_GRANTED
+          }
+
           @OptIn(ExperimentalMaterial3Api::class)
           @Composable
           fun KmPicScanApp(
@@ -304,58 +363,75 @@ jobs:
               onClearExternalUri: () -> Unit
           ) {
               val context = LocalContext.current
-              val prefs = remember { context.getSharedPreferences("kmpicscan_prefs", Context.MODE_PRIVATE) }
 
               var selectedTab by remember { mutableIntStateOf(0) }
-              var folderUri by remember {
-                  mutableStateOf(prefs.getString("saved_folder_uri", null)?.let { Uri.parse(it) })
-              }
-              var folderImages by remember { mutableStateOf<List<ImageItem>>(emptyList()) }
-              var isLoadingFolder by remember { mutableStateOf(false) }
+              var hasPermission by remember { mutableStateOf(hasGalleryPermission(context)) }
+              var folders by remember { mutableStateOf<List<GalleryFolder>>(emptyList()) }
+              var isLoadingGallery by remember { mutableStateOf(false) }
 
-              var viewingImage by remember { mutableStateOf<ImageItem?>(null) }
+              // Active folder opened inside Gallery tab
+              var openedFolder by remember { mutableStateOf<GalleryFolder?>(null) }
+              // Full-screen photo viewer
+              var viewingPhoto by remember { mutableStateOf<PhotoItem?>(null) }
+
+              val permissionLauncher = rememberLauncherForActivityResult(
+                  contract = ActivityResultContracts.RequestPermission()
+              ) { granted ->
+                  hasPermission = granted
+                  if (!granted) {
+                      Toast.makeText(context, "Storage permission is needed to load gallery folders", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              LaunchedEffect(Unit) {
+                  if (!hasPermission) {
+                      permissionLauncher.launch(requiredGalleryPermission())
+                  }
+              }
+
+              LaunchedEffect(hasPermission) {
+                  if (hasPermission) {
+                      isLoadingGallery = true
+                      folders = loadAllGalleryFolders(context)
+                      isLoadingGallery = false
+                  }
+              }
 
               LaunchedEffect(externalUri) {
                   if (externalUri != null) {
-                      viewingImage = ImageItem(
+                      viewingPhoto = PhotoItem(
                           uri = externalUri,
-                          name = getFileName(context, externalUri),
-                          lastModified = System.currentTimeMillis()
+                          name = getSingleFileName(context, externalUri),
+                          folderName = "Shared",
+                          relativePath = "",
+                          dateAdded = System.currentTimeMillis() / 1000L
                       )
                   }
               }
 
-              LaunchedEffect(folderUri) {
-                  val currentUri = folderUri ?: return@LaunchedEffect
-                  isLoadingFolder = true
-                  folderImages = loadImagesFromFolder(context, currentUri)
-                  isLoadingFolder = false
-              }
-
-              val folderPickerLauncher = rememberLauncherForActivityResult(
-                  contract = ActivityResultContracts.OpenDocumentTree()
-              ) { uri: Uri? ->
-                  if (uri != null) {
-                      try {
-                          val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-                          context.contentResolver.takePersistableUriPermission(uri, takeFlags)
-                      } catch (_: Exception) { }
-                      prefs.edit().putString("saved_folder_uri", uri.toString()).apply()
-                      folderUri = uri
-                  }
-              }
-
-              if (viewingImage != null) {
+              if (viewingPhoto != null) {
                   BackHandler {
-                      viewingImage = null
+                      viewingPhoto = null
                       onClearExternalUri()
                   }
-                  PictureViewerScreen(
-                      image = viewingImage!!,
+                  PhotoViewerScreen(
+                      photo = viewingPhoto!!,
                       onBack = {
-                          viewingImage = null
+                          viewingPhoto = null
                           onClearExternalUri()
                       }
+                  )
+                  return
+              }
+
+              if (selectedTab == 0 && openedFolder != null) {
+                  BackHandler {
+                      openedFolder = null
+                  }
+                  FolderPhotosScreen(
+                      folder = openedFolder!!,
+                      onBack = { openedFolder = null },
+                      onOpenPhoto = { viewingPhoto = it }
                   )
                   return
               }
@@ -364,63 +440,67 @@ jobs:
                   topBar = {
                       TopAppBar(
                           title = {
-                              Column {
-                                  Text("KmPicScan", fontWeight = FontWeight.Bold)
-                                  val folderName = folderUri?.let {
-                                      DocumentFile.fromTreeUri(context, it)?.name ?: "Selected Folder"
-                                  } ?: "No folder selected"
-                                  Text(
-                                      text = folderName,
-                                      fontSize = 12.sp,
-                                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                      maxLines = 1,
-                                      overflow = TextOverflow.Ellipsis
-                                  )
-                              }
+                              Text(
+                                  text = if (selectedTab == 0) "KmPicScan — Gallery" else "KmPicScan — Search",
+                                  fontSize = 18.sp
+                              )
                           },
                           actions = {
-                              FilledTonalButton(
-                                  onClick = { folderPickerLauncher.launch(null) },
-                                  modifier = Modifier.padding(end = 8.dp)
-                              ) {
-                                  Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                  Spacer(Modifier.width(6.dp))
-                                  Text("Select Folder")
+                              if (selectedTab == 0 && hasPermission) {
+                                  IconButton(
+                                      onClick = {
+                                          isLoadingGallery = true
+                                          folders = emptyList()
+                                          hasPermission = hasGalleryPermission(context)
+                                      }
+                                  ) {
+                                      Icon(Icons.Default.Refresh, contentDescription = "Refresh folders")
+                                  }
                               }
-                          }
+                          },
+                          colors = TopAppBarDefaults.topAppBarColors(
+                              containerColor = MaterialTheme.colorScheme.surfaceVariant
+                          )
                       )
                   },
                   bottomBar = {
-                      NavigationBar {
+                      NavigationBar(
+                          containerColor = MaterialTheme.colorScheme.surfaceVariant
+                      ) {
                           NavigationBarItem(
                               selected = selectedTab == 0,
                               onClick = { selectedTab = 0 },
                               icon = { Icon(Icons.Default.PhotoLibrary, contentDescription = "Gallery") },
-                              label = { Text("Gallery & Scan") }
+                              label = { Text("Gallery") }
                           )
                           NavigationBarItem(
                               selected = selectedTab == 1,
-                              onClick = { selectedTab = 1 },
-                              icon = { Icon(Icons.Default.Search, contentDescription = "Search Content") },
+                              onClick = {
+                                  openedFolder = null
+                                  selectedTab = 1
+                              },
+                              icon = { Icon(Icons.Default.FolderSearch, contentDescription = "Search Content") },
                               label = { Text("Search Content") }
                           )
                       }
                   }
-              ) { padding ->
-                  Box(modifier = Modifier.padding(padding).fillMaxSize()) {
-                      when (selectedTab) {
-                          0 -> GalleryTab(
-                              folderUri = folderUri,
-                              images = folderImages,
-                              isLoading = isLoadingFolder,
-                              onSelectFolder = { folderPickerLauncher.launch(null) },
-                              onOpenImage = { viewingImage = it }
+              ) { innerPadding ->
+                  Box(
+                      modifier = Modifier
+                          .padding(innerPadding)
+                          .fillMaxSize()
+                  ) {
+                      if (selectedTab == 0) {
+                          GalleryFoldersTab(
+                              hasPermission = hasPermission,
+                              isLoading = isLoadingGallery,
+                              folders = folders,
+                              onRequestPermission = { permissionLauncher.launch(requiredGalleryPermission()) },
+                              onOpenFolder = { openedFolder = it }
                           )
-                          1 -> SearchContentTab(
-                              folderUri = folderUri,
-                              images = folderImages,
-                              onSelectFolder = { folderPickerLauncher.launch(null) },
-                              onOpenImage = { viewingImage = it }
+                      } else {
+                          SearchInFolderTab(
+                              onOpenPhoto = { viewingPhoto = it }
                           )
                       }
                   }
@@ -428,15 +508,44 @@ jobs:
           }
 
           @Composable
-          fun GalleryTab(
-              folderUri: Uri?,
-              images: List<ImageItem>,
+          fun GalleryFoldersTab(
+              hasPermission: Boolean,
               isLoading: Boolean,
-              onSelectFolder: () -> Unit,
-              onOpenImage: (ImageItem) -> Unit
+              folders: List<GalleryFolder>,
+              onRequestPermission: () -> Unit,
+              onOpenFolder: (GalleryFolder) -> Unit
           ) {
-              if (folderUri == null) {
-                  EmptyFolderPrompt(onSelectFolder)
+              if (!hasPermission) {
+                  Column(
+                      modifier = Modifier
+                          .fillMaxSize()
+                          .padding(24.dp),
+                      verticalArrangement = Arrangement.Center,
+                      horizontalAlignment = Alignment.CenterHorizontally
+                  ) {
+                      Icon(
+                          imageVector = Icons.Default.PermMedia,
+                          contentDescription = null,
+                          modifier = Modifier.size(56.dp),
+                          tint = MaterialTheme.colorScheme.primary
+                      )
+                      Spacer(Modifier.height(12.dp))
+                      Text(
+                          text = "Gallery Access Required",
+                          fontSize = 18.sp,
+                          fontWeight = FontWeight.SemiBold
+                      )
+                      Spacer(Modifier.height(6.dp))
+                      Text(
+                          text = "Allow access to photos to view all pictures grouped by folder on your phone.",
+                          fontSize = 13.sp,
+                          color = MaterialTheme.colorScheme.onSurfaceVariant
+                      )
+                      Spacer(Modifier.height(16.dp))
+                      Button(onClick = onRequestPermission) {
+                          Text("Grant Permission")
+                      }
+                  }
                   return
               }
 
@@ -447,102 +556,221 @@ jobs:
                   return
               }
 
-              if (images.isEmpty()) {
+              if (folders.isEmpty()) {
                   Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                      Text("No pictures found in this folder.", color = Color.Gray)
+                      Text("No pictures found on device.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                   }
                   return
               }
 
               LazyVerticalGrid(
-                  columns = GridCells.Adaptive(minSize = 115.dp),
-                  contentPadding = PaddingValues(6.dp),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp),
-                  verticalArrangement = Arrangement.spacedBy(6.dp),
+                  columns = GridCells.Fixed(2),
+                  contentPadding = PaddingValues(10.dp),
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  verticalArrangement = Arrangement.spacedBy(10.dp),
                   modifier = Modifier.fillMaxSize()
               ) {
-                  items(images, key = { it.uri.toString() }) { item ->
-                      Box(
+                  items(folders, key = { it.name }) { folder ->
+                      Card(
+                          shape = RoundedCornerShape(10.dp),
+                          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                           modifier = Modifier
-                              .aspectRatio(1f)
-                              .clip(RoundedCornerShape(8.dp))
-                              .background(Color(0xFF1E1E1E))
-                              .clickable { onOpenImage(item) }
+                              .fillMaxWidth()
+                              .clickable { onOpenFolder(folder) }
                       ) {
-                          AsyncImage(
-                              model = item.uri,
-                              contentDescription = item.name,
-                              contentScale = ContentScale.Crop,
-                              modifier = Modifier.fillMaxSize()
-                          )
-                          Box(
-                              modifier = Modifier
-                                  .align(Alignment.BottomCenter)
-                                  .fillMaxWidth()
-                                  .background(Color.Black.copy(alpha = 0.55f))
-                                  .padding(horizontal = 4.dp, vertical = 2.dp)
-                          ) {
-                              Text(
-                                  text = item.name,
-                                  fontSize = 10.sp,
-                                  color = Color.White,
-                                  maxLines = 1,
-                                  overflow = TextOverflow.Ellipsis
+                          Column {
+                              AsyncImage(
+                                  model = folder.coverUri,
+                                  contentDescription = folder.name,
+                                  contentScale = ContentScale.Crop,
+                                  modifier = Modifier
+                                      .fillMaxWidth()
+                                      .height(130.dp)
                               )
+                              Column(modifier = Modifier.padding(10.dp)) {
+                                  Text(
+                                      text = folder.name,
+                                      fontSize = 14.sp,
+                                      fontWeight = FontWeight.SemiBold,
+                                      maxLines = 1,
+                                      overflow = TextOverflow.Ellipsis
+                                  )
+                                  Text(
+                                      text = "${folder.count} ${if (folder.count == 1) "photo" else "photos"}",
+                                      fontSize = 12.sp,
+                                      color = MaterialTheme.colorScheme.onSurfaceVariant
+                                  )
+                              }
                           }
                       }
                   }
               }
           }
 
+          @OptIn(ExperimentalMaterial3Api::class)
           @Composable
-          fun SearchContentTab(
-              folderUri: Uri?,
-              images: List<ImageItem>,
-              onSelectFolder: () -> Unit,
-              onOpenImage: (ImageItem) -> Unit
+          fun FolderPhotosScreen(
+              folder: GalleryFolder,
+              onBack: () -> Unit,
+              onOpenPhoto: (PhotoItem) -> Unit
+          ) {
+              Scaffold(
+                  topBar = {
+                      TopAppBar(
+                          title = {
+                              Column {
+                                  Text(folder.name, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                  Text("${folder.count} photos", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                              }
+                          },
+                          navigationIcon = {
+                              IconButton(onClick = onBack) {
+                                  Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                              }
+                          },
+                          colors = TopAppBarDefaults.topAppBarColors(
+                              containerColor = MaterialTheme.colorScheme.surfaceVariant
+                          )
+                      )
+                  }
+              ) { innerPadding ->
+                  LazyVerticalGrid(
+                      columns = GridCells.Fixed(3),
+                      contentPadding = PaddingValues(4.dp),
+                      horizontalArrangement = Arrangement.spacedBy(4.dp),
+                      verticalArrangement = Arrangement.spacedBy(4.dp),
+                      modifier = Modifier
+                          .padding(innerPadding)
+                          .fillMaxSize()
+                  ) {
+                      items(folder.photos, key = { it.uri.toString() }) { photo ->
+                          AsyncImage(
+                              model = photo.uri,
+                              contentDescription = photo.name,
+                              contentScale = ContentScale.Crop,
+                              modifier = Modifier
+                                  .aspectRatio(1f)
+                                  .clip(RoundedCornerShape(4.dp))
+                                  .background(Color(0xFF1E1E1E))
+                                  .clickable { onOpenPhoto(photo) }
+                          )
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun SearchInFolderTab(
+              onOpenPhoto: (PhotoItem) -> Unit
           ) {
               val context = LocalContext.current
+              val prefs = remember { context.getSharedPreferences("kmpicscan_search_prefs", Context.MODE_PRIVATE) }
               val scope = rememberCoroutineScope()
 
-              var queryText by remember { mutableStateOf("") }
-              var isScanning by remember { mutableStateOf(false) }
-              var scannedCount by remember { mutableIntStateOf(0) }
-              var matches by remember { mutableStateOf<List<SearchMatch>>(emptyList()) }
-              var hasSearched by remember { mutableStateOf(false) }
+              var selectedFolderUri by remember {
+                  mutableStateOf(prefs.getString("search_folder_uri", null)?.let { Uri.parse(it) })
+              }
+              var selectedFolderLabel by remember {
+                  mutableStateOf(
+                      prefs.getString("search_folder_uri", null)?.let {
+                          DocumentFile.fromTreeUri(context, Uri.parse(it))?.name ?: "Selected Folder"
+                      } ?: "No folder selected"
+                  )
+              }
 
-              val ocrCache = remember { mutableStateMapOf<String, String>() }
+              var searchQuery by remember { mutableStateOf("") }
+              var isScanning by remember { mutableStateOf(false) }
+              var totalFound by remember { mutableIntStateOf(0) }
+              var scannedSoFar by remember { mutableIntStateOf(0) }
+              var results by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+              var hasRunSearch by remember { mutableStateOf(false) }
+
+              val textCache = remember { mutableStateMapOf<String, String>() }
+
+              val folderPicker = rememberLauncherForActivityResult(
+                  contract = ActivityResultContracts.OpenDocumentTree()
+              ) { uri: Uri? ->
+                  if (uri != null) {
+                      try {
+                          context.contentResolver.takePersistableUriPermission(
+                              uri,
+                              Intent.FLAG_GRANT_READ_URI_PERMISSION
+                          )
+                      } catch (_: Exception) { }
+                      prefs.edit().putString("search_folder_uri", uri.toString()).apply()
+                      selectedFolderUri = uri
+                      selectedFolderLabel = DocumentFile.fromTreeUri(context, uri)?.name ?: "Selected Folder"
+                      results = emptyList()
+                      hasRunSearch = false
+                  }
+              }
 
               Column(
                   modifier = Modifier
                       .fillMaxSize()
-                      .padding(12.dp)
+                      .padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(10.dp)
               ) {
+                  // Folder selector row
+                  Surface(
+                      color = MaterialTheme.colorScheme.surfaceVariant,
+                      shape = RoundedCornerShape(10.dp),
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
+                      Row(
+                          modifier = Modifier
+                              .fillMaxWidth()
+                              .padding(horizontal = 12.dp, vertical = 10.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.SpaceBetween
+                      ) {
+                          Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                              Text(
+                                  text = "Target Folder (includes subfolders)",
+                                  fontSize = 11.sp,
+                                  color = MaterialTheme.colorScheme.onSurfaceVariant
+                              )
+                              Text(
+                                  text = selectedFolderLabel,
+                                  fontSize = 14.sp,
+                                  fontWeight = FontWeight.Medium,
+                                  maxLines = 1,
+                                  overflow = TextOverflow.Ellipsis
+                              )
+                          }
+                          FilledTonalButton(onClick = { folderPicker.launch(null) }) {
+                              Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                              Spacer(Modifier.width(6.dp))
+                              Text("Select")
+                          }
+                      }
+                  }
+
+                  // Type or paste character/text input
                   OutlinedTextField(
-                      value = queryText,
-                      onValueChange = { queryText = it },
-                      label = { Text("Type or paste text to search in pictures") },
+                      value = searchQuery,
+                      onValueChange = { searchQuery = it },
+                      label = { Text("Type or paste character / text to find") },
+                      singleLine = true,
                       modifier = Modifier.fillMaxWidth(),
-                      minLines = 2,
-                      maxLines = 4,
                       trailingIcon = {
                           Row {
                               IconButton(onClick = {
                                   val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                  val pasted = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
-                                  if (!pasted.isNullOrBlank()) {
-                                      queryText = pasted
+                                  val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+                                  if (!clipText.isNullOrEmpty()) {
+                                      searchQuery = clipText
                                   } else {
                                       Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
                                   }
                               }) {
                                   Icon(Icons.Default.ContentPaste, contentDescription = "Paste")
                               }
-                              if (queryText.isNotEmpty()) {
+                              if (searchQuery.isNotEmpty()) {
                                   IconButton(onClick = {
-                                      queryText = ""
-                                      matches = emptyList()
-                                      hasSearched = false
+                                      searchQuery = ""
+                                      results = emptyList()
+                                      hasRunSearch = false
                                   }) {
                                       Icon(Icons.Default.Clear, contentDescription = "Clear")
                                   }
@@ -551,122 +779,128 @@ jobs:
                       }
                   )
 
-                  Spacer(Modifier.height(10.dp))
+                  Button(
+                      onClick = {
+                          val rootUri = selectedFolderUri
+                          if (rootUri == null) {
+                              Toast.makeText(context, "Please select a folder first", Toast.LENGTH_SHORT).show()
+                              return@Button
+                          }
+                          if (searchQuery.isEmpty()) {
+                              Toast.makeText(context, "Type or paste a character or word to search", Toast.LENGTH_SHORT).show()
+                              return@Button
+                          }
+                          scope.launch {
+                              isScanning = true
+                              hasRunSearch = true
+                              results = emptyList()
+                              scannedSoFar = 0
+                              totalFound = 0
 
-                  Row(
-                      modifier = Modifier.fillMaxWidth(),
-                      horizontalArrangement = Arrangement.spacedBy(8.dp)
-                  ) {
-                      OutlinedButton(
-                          onClick = onSelectFolder,
-                          modifier = Modifier.weight(1f)
-                      ) {
-                          Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
-                          Spacer(Modifier.width(6.dp))
-                          Text(if (folderUri == null) "Pick Folder" else "Change Folder (${images.size})")
-                      }
+                              val allPhotos = collectPhotosRecursively(context, rootUri)
+                              totalFound = allPhotos.size
 
-                      Button(
-                          onClick = {
-                              if (folderUri == null) {
-                                  Toast.makeText(context, "Please select a folder first", Toast.LENGTH_SHORT).show()
-                                  return@Button
-                              }
-                              if (queryText.isBlank()) {
-                                  Toast.makeText(context, "Enter or paste text to search", Toast.LENGTH_SHORT).show()
-                                  return@Button
-                              }
-                              scope.launch {
-                                  isScanning = true
-                                  scannedCount = 0
-                                  matches = emptyList()
-                                  hasSearched = true
-                                  val needle = queryText.trim().lowercase()
-                                  val found = mutableListOf<SearchMatch>()
+                              val needle = searchQuery.lowercase()
+                              val matchedList = mutableListOf<SearchHit>()
 
-                                  for (img in images) {
-                                      val key = img.uri.toString()
-                                      val text = ocrCache[key] ?: run {
-                                          val recognized = extractTextFromUri(context, img.uri)
-                                          ocrCache[key] = recognized
-                                          recognized
-                                      }
-                                      scannedCount++
-                                      if (text.lowercase().contains(needle)) {
-                                          found.add(SearchMatch(img, text))
-                                          matches = found.toList()
-                                      }
+                              for (photo in allPhotos) {
+                                  val key = photo.uri.toString()
+                                  val text = textCache[key] ?: run {
+                                      val extracted = recognizeTextInImage(context, photo.uri)
+                                      textCache[key] = extracted
+                                      extracted
                                   }
-                                  isScanning = false
+                                  scannedSoFar++
+                                  if (text.lowercase().contains(needle)) {
+                                      matchedList.add(SearchHit(photo, text))
+                                      results = matchedList.toList()
+                                  }
                               }
-                          },
-                          enabled = !isScanning,
-                          modifier = Modifier.weight(1f)
-                      ) {
-                          Icon(Icons.Default.DocumentScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                          Spacer(Modifier.width(6.dp))
-                          Text(if (isScanning) "Scanning..." else "Scan & Search")
-                      }
+                              isScanning = false
+                          }
+                      },
+                      enabled = !isScanning,
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .height(46.dp)
+                  ) {
+                      Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                      Spacer(Modifier.width(8.dp))
+                      Text(if (isScanning) "Scanning..." else "Scan Folder & Subfolders")
                   }
 
                   if (isScanning) {
-                      Spacer(Modifier.height(10.dp))
                       LinearProgressIndicator(
-                          progress = { if (images.isEmpty()) 0f else scannedCount.toFloat() / images.size.toFloat() },
+                          progress = { if (totalFound == 0) 0f else scannedSoFar.toFloat() / totalFound.toFloat() },
                           modifier = Modifier.fillMaxWidth()
                       )
                       Text(
-                          text = "Scanning picture $scannedCount of ${images.size}...",
+                          text = "Scanned $scannedSoFar of $totalFound pictures...",
                           fontSize = 12.sp,
-                          color = MaterialTheme.colorScheme.primary,
-                          modifier = Modifier.padding(top = 4.dp)
+                          color = MaterialTheme.colorScheme.primary
                       )
                   }
 
-                  Spacer(Modifier.height(10.dp))
-
-                  if (hasSearched && !isScanning && matches.isEmpty()) {
-                      Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                          Text("No matching text found in ${images.size} pictures.", color = Color.Gray)
+                  if (hasRunSearch && !isScanning && results.isEmpty()) {
+                      Box(
+                          modifier = Modifier.fillMaxSize(),
+                          contentAlignment = Alignment.Center
+                      ) {
+                          Text(
+                              text = "No pictures matched \"$searchQuery\" ($totalFound scanned).",
+                              color = MaterialTheme.colorScheme.onSurfaceVariant,
+                              fontSize = 13.sp
+                          )
                       }
                   } else {
                       LazyColumn(
                           verticalArrangement = Arrangement.spacedBy(8.dp),
                           modifier = Modifier.fillMaxSize()
                       ) {
-                          items(matches, key = { it.image.uri.toString() }) { match ->
+                          items(results, key = { it.photo.uri.toString() }) { hit ->
                               Card(
+                                  colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                  shape = RoundedCornerShape(8.dp),
                                   modifier = Modifier
                                       .fillMaxWidth()
-                                      .clickable { onOpenImage(match.image) },
-                                  shape = RoundedCornerShape(10.dp)
+                                      .clickable { onOpenPhoto(hit.photo) }
                               ) {
                                   Row(
                                       modifier = Modifier.padding(10.dp),
                                       verticalAlignment = Alignment.CenterVertically
                                   ) {
                                       AsyncImage(
-                                          model = match.image.uri,
-                                          contentDescription = match.image.name,
+                                          model = hit.photo.uri,
+                                          contentDescription = hit.photo.name,
                                           contentScale = ContentScale.Crop,
                                           modifier = Modifier
-                                              .size(72.dp)
-                                              .clip(RoundedCornerShape(8.dp))
+                                              .size(68.dp)
+                                              .clip(RoundedCornerShape(6.dp))
                                       )
-                                      Spacer(Modifier.width(12.dp))
+                                      Spacer(Modifier.width(10.dp))
                                       Column(modifier = Modifier.weight(1f)) {
                                           Text(
-                                              text = match.image.name,
-                                              fontWeight = FontWeight.Bold,
+                                              text = hit.photo.name,
+                                              fontSize = 14.sp,
+                                              fontWeight = FontWeight.SemiBold,
                                               maxLines = 1,
                                               overflow = TextOverflow.Ellipsis
                                           )
-                                          Spacer(Modifier.height(4.dp))
+                                          if (hit.photo.relativePath.isNotEmpty()) {
+                                              Text(
+                                                  text = hit.photo.relativePath,
+                                                  fontSize = 11.sp,
+                                                  color = MaterialTheme.colorScheme.primary,
+                                                  maxLines = 1,
+                                                  overflow = TextOverflow.Ellipsis
+                                              )
+                                          }
+                                          Spacer(Modifier.height(3.dp))
                                           Text(
-                                              text = match.extractedText.replace("\n", " "),
+                                              text = hit.matchedText.replace("\n", " "),
                                               fontSize = 12.sp,
                                               color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                              maxLines = 3,
+                                              maxLines = 2,
                                               overflow = TextOverflow.Ellipsis
                                           )
                                       }
@@ -680,8 +914,8 @@ jobs:
 
           @OptIn(ExperimentalMaterial3Api::class)
           @Composable
-          fun PictureViewerScreen(
-              image: ImageItem,
+          fun PhotoViewerScreen(
+              photo: PhotoItem,
               onBack: () -> Unit
           ) {
               val context = LocalContext.current
@@ -689,7 +923,6 @@ jobs:
 
               var scale by remember { mutableFloatStateOf(1f) }
               var offset by remember { mutableStateOf(Offset.Zero) }
-
               var isScanning by remember { mutableStateOf(false) }
               var scannedText by remember { mutableStateOf<String?>(null) }
 
@@ -698,10 +931,10 @@ jobs:
                       TopAppBar(
                           title = {
                               Text(
-                                  text = image.name,
+                                  text = photo.name,
+                                  fontSize = 16.sp,
                                   maxLines = 1,
-                                  overflow = TextOverflow.Ellipsis,
-                                  fontSize = 16.sp
+                                  overflow = TextOverflow.Ellipsis
                               )
                           },
                           navigationIcon = {
@@ -715,32 +948,34 @@ jobs:
                                       scale = 1f
                                       offset = Offset.Zero
                                   }) {
-                                      Icon(Icons.Default.ZoomOutMap, contentDescription = "Reset Zoom")
+                                      Icon(Icons.Default.ZoomOutMap, contentDescription = "Reset zoom")
                                   }
                               }
-                              Button(
+                              TextButton(
                                   onClick = {
                                       scope.launch {
                                           isScanning = true
-                                          val result = extractTextFromUri(context, image.uri)
-                                          scannedText = result.ifBlank { "No readable text detected in this picture." }
+                                          val found = recognizeTextInImage(context, photo.uri)
+                                          scannedText = found.ifBlank { "No text found in this picture." }
                                           isScanning = false
                                       }
                                   },
-                                  enabled = !isScanning,
-                                  modifier = Modifier.padding(end = 8.dp)
+                                  enabled = !isScanning
                               ) {
                                   Icon(Icons.Default.DocumentScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                                  Spacer(Modifier.width(6.dp))
-                                  Text(if (isScanning) "Scanning..." else "Scan Text")
+                                  Spacer(Modifier.width(4.dp))
+                                  Text(if (isScanning) "Scanning..." else "Scan")
                               }
-                          }
+                          },
+                          colors = TopAppBarDefaults.topAppBarColors(
+                              containerColor = MaterialTheme.colorScheme.surfaceVariant
+                          )
                       )
                   }
-              ) { padding ->
+              ) { innerPadding ->
                   Box(
                       modifier = Modifier
-                          .padding(padding)
+                          .padding(innerPadding)
                           .fillMaxSize()
                           .background(Color.Black)
                           .pointerInput(Unit) {
@@ -756,8 +991,8 @@ jobs:
                       contentAlignment = Alignment.Center
                   ) {
                       AsyncImage(
-                          model = image.uri,
-                          contentDescription = image.name,
+                          model = photo.uri,
+                          contentDescription = photo.name,
                           contentScale = ContentScale.Fit,
                           modifier = Modifier
                               .fillMaxSize()
@@ -768,16 +1003,13 @@ jobs:
                                   translationY = offset.y
                               )
                       )
-
                       if (isScanning) {
                           CircularProgressIndicator()
                       }
                   }
 
                   if (scannedText != null) {
-                      ModalBottomSheet(
-                          onDismissRequest = { scannedText = null }
-                      ) {
+                      ModalBottomSheet(onDismissRequest = { scannedText = null }) {
                           Column(
                               modifier = Modifier
                                   .fillMaxWidth()
@@ -788,102 +1020,152 @@ jobs:
                                   horizontalArrangement = Arrangement.SpaceBetween,
                                   verticalAlignment = Alignment.CenterVertically
                               ) {
-                                  Text("Scanned Content", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                  Text("Scanned Text", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                                   FilledTonalButton(onClick = {
                                       val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                       clipboard.setPrimaryClip(ClipData.newPlainText("Scanned Text", scannedText))
-                                      Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                                      Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                                   }) {
                                       Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                       Spacer(Modifier.width(6.dp))
-                                      Text("Copy All")
+                                      Text("Copy")
                                   }
                               }
-                              Spacer(Modifier.height(10.dp))
+                              Spacer(Modifier.height(8.dp))
                               Surface(
                                   color = MaterialTheme.colorScheme.surfaceVariant,
                                   shape = RoundedCornerShape(8.dp),
                                   modifier = Modifier
                                       .fillMaxWidth()
-                                      .heightIn(min = 100.dp, max = 320.dp)
+                                      .heightIn(min = 90.dp, max = 300.dp)
                               ) {
                                   Text(
                                       text = scannedText!!,
+                                      fontSize = 14.sp,
                                       modifier = Modifier
                                           .padding(12.dp)
-                                          .verticalScroll(rememberScrollState()),
-                                      fontSize = 14.sp
+                                          .verticalScroll(rememberScrollState())
                                   )
                               }
-                              Spacer(Modifier.height(20.dp))
+                              Spacer(Modifier.height(16.dp))
                           }
                       }
                   }
               }
           }
 
-          @Composable
-          fun EmptyFolderPrompt(onSelectFolder: () -> Unit) {
-              Column(
-                  modifier = Modifier.fillMaxSize().padding(24.dp),
-                  verticalArrangement = Arrangement.Center,
-                  horizontalAlignment = Alignment.CenterHorizontally
-              ) {
-                  Icon(
-                      imageVector = Icons.Default.PhotoLibrary,
-                      contentDescription = null,
-                      modifier = Modifier.size(64.dp),
-                      tint = MaterialTheme.colorScheme.primary
-                  )
-                  Spacer(Modifier.height(12.dp))
-                  Text("Select a Picture Folder", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                  Text(
-                      text = "Choose a folder to view images, scan text inside them, or search across all photos.",
-                      color = Color.Gray,
-                      fontSize = 13.sp,
-                      modifier = Modifier.padding(top = 6.dp, bottom = 16.dp)
-                  )
-                  Button(onClick = onSelectFolder) {
-                      Icon(Icons.Default.FolderOpen, contentDescription = null)
-                      Spacer(Modifier.width(8.dp))
-                      Text("Choose Folder")
+          suspend fun loadAllGalleryFolders(context: Context): List<GalleryFolder> = withContext(Dispatchers.IO) {
+              val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                  MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+              } else {
+                  MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+              }
+
+              val projection = mutableListOf(
+                  MediaStore.Images.Media._ID,
+                  MediaStore.Images.Media.DISPLAY_NAME,
+                  MediaStore.Images.Media.DATE_ADDED
+              )
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                  projection.add(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                  projection.add(MediaStore.Images.Media.RELATIVE_PATH)
+              } else {
+                  @Suppress("DEPRECATION")
+                  projection.add(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+              }
+
+              val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+              val grouped = linkedMapOf<String, MutableList<PhotoItem>>()
+
+              context.contentResolver.query(
+                  collection,
+                  projection.toTypedArray(),
+                  null,
+                  null,
+                  sortOrder
+              )?.use { cursor ->
+                  val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                  val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                  val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                  val bucketCol = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                  val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+                  } else {
+                      -1
+                  }
+
+                  while (cursor.moveToNext()) {
+                      val id = cursor.getLong(idCol)
+                      val name = cursor.getString(nameCol) ?: "Photo"
+                      val dateAdded = cursor.getLong(dateCol)
+                      val bucket = if (bucketCol >= 0) cursor.getString(bucketCol)?.takeIf { it.isNotBlank() } else null
+                      val relPath = if (relPathCol >= 0) cursor.getString(relPathCol) ?: "" else ""
+                      val folderTitle = bucket ?: relPath.trim('/').substringAfterLast('/', "Pictures").ifBlank { "Pictures" }
+
+                      val uri = ContentUris.withAppendedId(collection, id)
+                      val item = PhotoItem(
+                          uri = uri,
+                          name = name,
+                          folderName = folderTitle,
+                          relativePath = relPath,
+                          dateAdded = dateAdded
+                      )
+                      grouped.getOrPut(folderTitle) { mutableListOf() }.add(item)
                   }
               }
+
+              grouped.map { (folderName, photos) ->
+                  GalleryFolder(name = folderName, photos = photos)
+              }.sortedByDescending { it.count }
           }
 
-          suspend fun loadImagesFromFolder(context: Context, treeUri: Uri): List<ImageItem> = withContext(Dispatchers.IO) {
-              val root = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext emptyList()
-              val supportedExt = setOf("jpg", "jpeg", "png", "webp", "bmp", "heic")
-              root.listFiles()
-                  .filter { file ->
-                      file.isFile && (
-                          (file.type?.startsWith("image/") == true) ||
-                          (file.name?.substringAfterLast('.', "")?.lowercase() in supportedExt)
-                      )
-                  }
-                  .map { file ->
-                      ImageItem(
-                          uri = file.uri,
-                          name = file.name ?: "Image",
-                          lastModified = file.lastModified()
-                      )
-                  }
-                  .sortedByDescending { it.lastModified }
-          }
+          suspend fun collectPhotosRecursively(context: Context, rootTreeUri: Uri): List<PhotoItem> =
+              withContext(Dispatchers.IO) {
+                  val root = DocumentFile.fromTreeUri(context, rootTreeUri) ?: return@withContext emptyList()
+                  val found = mutableListOf<PhotoItem>()
+                  val supportedExt = setOf("jpg", "jpeg", "png", "webp", "bmp", "heic")
 
-          suspend fun extractTextFromUri(context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
+                  fun walk(dir: DocumentFile, pathPrefix: String) {
+                      for (child in dir.listFiles()) {
+                          val childName = child.name ?: "item"
+                          if (child.isDirectory) {
+                              val nextPrefix = if (pathPrefix.isEmpty()) childName else "$pathPrefix/$childName"
+                              walk(child, nextPrefix)
+                          } else if (child.isFile) {
+                              val ext = childName.substringAfterLast('.', "").lowercase()
+                              val isImg = (child.type?.startsWith("image/") == true) || (ext in supportedExt)
+                              if (isImg) {
+                                  found.add(
+                                      PhotoItem(
+                                          uri = child.uri,
+                                          name = childName,
+                                          folderName = dir.name ?: "Folder",
+                                          relativePath = if (pathPrefix.isEmpty()) childName else "$pathPrefix/$childName",
+                                          dateAdded = child.lastModified() / 1000L
+                                      )
+                                  )
+                              }
+                          }
+                      }
+                  }
+
+                  walk(root, "")
+                  found
+              }
+
+          suspend fun recognizeTextInImage(context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
               try {
                   val image = InputImage.fromFilePath(context, uri)
                   val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
                   val result = recognizer.process(image).await()
                   result.text
-              } catch (e: Exception) {
+              } catch (_: Exception) {
                   ""
               }
           }
 
-          fun getFileName(context: Context, uri: Uri): String {
-              return DocumentFile.fromSingleUri(context, uri)?.name ?: uri.lastPathSegment ?: "Shared Picture"
+          fun getSingleFileName(context: Context, uri: Uri): String {
+              return DocumentFile.fromSingleUri(context, uri)?.name ?: uri.lastPathSegment ?: "Picture"
           }
           EOF
 
