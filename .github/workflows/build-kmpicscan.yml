@@ -106,8 +106,8 @@ jobs:
                   applicationId "com.km.picscan"
                   minSdk 24
                   targetSdk 34
-                  versionCode 2
-                  versionName "1.1"
+                  versionCode 3
+                  versionName "1.2"
               }
 
               buildTypes {
@@ -369,9 +369,7 @@ jobs:
               var folders by remember { mutableStateOf<List<GalleryFolder>>(emptyList()) }
               var isLoadingGallery by remember { mutableStateOf(false) }
 
-              // Active folder opened inside Gallery tab
               var openedFolder by remember { mutableStateOf<GalleryFolder?>(null) }
-              // Full-screen photo viewer
               var viewingPhoto by remember { mutableStateOf<PhotoItem?>(null) }
 
               val permissionLauncher = rememberLauncherForActivityResult(
@@ -479,7 +477,7 @@ jobs:
                                   openedFolder = null
                                   selectedTab = 1
                               },
-                              icon = { Icon(Icons.Default.FolderSearch, contentDescription = "Search Content") },
+                              icon = { Icon(Icons.Default.ManageSearch, contentDescription = "Search Content") },
                               label = { Text("Search Content") }
                           )
                       }
@@ -711,7 +709,6 @@ jobs:
                       .padding(12.dp),
                   verticalArrangement = Arrangement.spacedBy(10.dp)
               ) {
-                  // Folder selector row
                   Surface(
                       color = MaterialTheme.colorScheme.surfaceVariant,
                       shape = RoundedCornerShape(10.dp),
@@ -746,7 +743,6 @@ jobs:
                       }
                   }
 
-                  // Type or paste character/text input
                   OutlinedTextField(
                       value = searchQuery,
                       onValueChange = { searchQuery = it },
